@@ -25,7 +25,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const HOOK_VERSION = '0.1.0';
+const HOOK_VERSION = '0.2.0';
 const CONTRACT = 1;
 const TIMEOUT_MS = 3000;
 const OUTBOX_MAX = 1000;
@@ -33,7 +33,7 @@ const HOME = process.env.AAP_EGM_HOME || path.join(homedir(), '.aap-egm');
 /** Review reports are read to count findings; larger files are not EGM reports. */
 const MAX_REPORT_BYTES = 2 * 1024 * 1024;
 
-const SKILLS = new Set(['egm-brainstorm', 'egm-draft', 'egm-review', 'egm-resolve', 'egm-review-loop', 'egm-bootstrap', 'egm-drift-report']);
+const SKILLS = new Set(['egm-brainstorm', 'egm-draft', 'egm-review', 'egm-resolve', 'egm-review-loop', 'egm-bootstrap', 'egm-drift-report', 'egm-lite']);
 const AGENTS = new Set([
   'egm-zoom-out', 'egm-comprehension', 'egm-design', 'egm-implementation-readiness', 'egm-structural', 'egm-style',
   'egm-codebase-details', 'egm-inventive-catalyst', 'egm-synthesizer', 'egm-bootstrap-orchestrator',
@@ -55,6 +55,8 @@ const FILE_KINDS = {
   'comprehension_report.md': 'reviewer-report',
   'critic_report.md': 'reviewer-report',
   'implementation_readiness_report.md': 'reviewer-report',
+  'egm_lite_checklist.md': 'lite-checklist',
+  'egm_lite_alternatives.md': 'lite-alternatives',
   'goldfish_review_report.md': 'review-report',
   'consolidated_review_report.md': 'review-report',
 };
@@ -238,6 +240,24 @@ function remember(session, key) {
   return true;
 }
 
+function persist(session) {
+  const { file, ...rest } = session;
+  writeJson(file, rest);
+}
+
+/** Skills invoked so far, kept in the session to classify review loops and accept EGM-Lite triggers. */
+function recordSkill(session, skill) {
+  const skills = new Set(session.skills ?? []);
+  if (skills.has(skill)) return;
+  skills.add(skill);
+  session.skills = [...skills];
+  persist(session);
+}
+
+function hasInvoked(session, skill) {
+  return (session.skills ?? []).includes(skill);
+}
+
 // ---------------------------------------------------------------------------
 // Names, artifacts, findings
 
@@ -289,23 +309,100 @@ function artifactKindOf(file) {
   return null;
 }
 
-/** Findings of a synthesized report by severity ("### [Issue] - Severity: Blocker"); counts only. */
-function findingsOf(file) {
-  const text = quietly(() => {
+function readReport(file) {
+  return quietly(() => {
     const data = readFileSync(file);
     return data.length > MAX_REPORT_BYTES ? '' : data.toString('utf8');
   }, '') ?? '';
+}
+
+/** Findings of a synthesized report by severity ("### [Issue] - Severity: Blocker"); counts only. */
+function findingsOf(file) {
+  const text = readReport(file);
   const counts = { blocker: 0, major: 0, nit: 0 };
   for (const m of text.matchAll(/Severity:\s*[*_`[]*\s*(Blocker|Major|Nit)\b/gi)) counts[m[1].toLowerCase()] += 1;
   return counts;
 }
 
+const RESOLVED_LINE = /^[\s>*_`#-]*status\s*:[\s*_`]*resolved\b/im;
+const SUGGESTION = /AI Suggestion[\s*_`]*:[\s*_`[]*(CONTEST|ESCALATE|PROPOSE\s+FIX|DECLINE)\b/gi;
+const FULL_WRITE_TOOLS = new Set(['write', 'create', 'createfile']);
+const REVIEW_REPORT_NAMES = new Set(['goldfish_review_report.md', 'consolidated_review_report.md']);
+
+/** `egm-resolve` marks a finished report with a `Status: resolved` line at the top. */
+function isResolved(text) {
+  return RESOLVED_LINE.test(text);
+}
+
+function suggestionCounts(text) {
+  const counts = { fix: 0, contest: 0, escalate: 0, decline: 0 };
+  for (const m of text.matchAll(SUGGESTION)) {
+    const value = m[1].toUpperCase();
+    counts[value.startsWith('PROPOSE') ? 'fix' : value.toLowerCase()] += 1;
+  }
+  return counts;
+}
+
+function loopKindOf(session) {
+  if (hasInvoked(session, 'egm-review-loop')) return 'review-loop';
+  return hasInvoked(session, 'egm-lite') ? 'lite' : 'review';
+}
+
+/** The report path relative to the repository root, so the same report has the same id on every machine. */
+function relativePathOf(cwd, file) {
+  const absolute = path.resolve(cwd, file);
+  const root = gitRoot(path.dirname(absolute)) ?? cwd;
+  return { absolute, relative: path.relative(root, absolute).replaceAll('\\', '/') };
+}
+
+/** Round and resolution events of a Goldfish review report written by `tool`. */
+function reviewLoopRecords(session, cwd, file, tool) {
+  const base = path.basename(file.replaceAll('\\', '/'));
+  if (!REVIEW_REPORT_NAMES.has(base)) return [];
+  const { absolute, relative } = relativePathOf(cwd, file);
+  const loopId = sha(session.id, relative);
+  const text = readReport(absolute);
+  session.rounds ??= {};
+
+  if (isResolved(text)) {
+    const round = session.rounds[loopId] ?? 0;
+    if (!remember(session, `resolved:${loopId}:${round}`)) return [];
+    const counts = suggestionCounts(text);
+    return [record('egm.review.resolved', session.id, {
+      'egm.loop.id': loopId,
+      'egm.suggest.fix': counts.fix,
+      'egm.suggest.contest': counts.contest,
+      'egm.suggest.escalate': counts.escalate,
+      'egm.suggest.decline': counts.decline,
+    })];
+  }
+  if (!FULL_WRITE_TOOLS.has(tool)) return [];
+  session.rounds[loopId] = (session.rounds[loopId] ?? 0) + 1;
+  persist(session);
+  const findings = findingsOf(absolute);
+  return [record('egm.loop.round', session.id, {
+    'egm.loop.id': loopId,
+    'egm.loop.kind': loopKindOf(session),
+    'egm.loop.round': Math.min(session.rounds[loopId], 50),
+    'egm.findings.blocker': findings.blocker,
+    'egm.findings.major': findings.major,
+    'egm.findings.nit': findings.nit,
+  })];
+}
+
+const LITE_STEPS = { checklist: 'checklist', exec: 'exec', proceed: 'exec', review: 'review', goldfish: 'review' };
+
+/** Compares only the first word of the prompt; the rest is never read into a variable that outlives this call. */
+function liteTrigger(prompt) {
+  const firstWord = (prompt.trim().split(/\s+/)[0] ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+$/u, '');
+  return Object.hasOwn(LITE_STEPS, firstWord) ? LITE_STEPS[firstWord] : null;
+}
+
 function artifactRecord(session, cwd, repository, file) {
   const kind = artifactKindOf(file);
   if (!kind) return null;
-  const absolute = path.resolve(cwd, file);
+  const { absolute, relative } = relativePathOf(cwd, file);
   const root = gitRoot(path.dirname(absolute)) ?? cwd;
-  const relative = path.relative(root, absolute).replaceAll('\\', '/');
   // One event per file and session: a draft written section by section, or a report edited while resolving, counts once.
   if (!remember(session, `${kind}:${relative}`)) return null;
   const attrs = { 'egm.artifact.kind': kind };
@@ -349,15 +446,25 @@ async function main() {
     const reason = ['complete', 'error', 'abort', 'timeout', 'user_exit'].includes(input.reason) ? input.reason : 'other';
     records.push(record('egm.session.end', session.id, { 'egm.session.duration_s': duration, 'egm.session.end_reason': reason }));
   } else if (event === 'userpromptsubmit' || event === 'userpromptsubmitted') {
+    const session = sessionOf(input, cwd, repository, false);
     const skill = promptSkill(input);
-    if (skill) records.push(record('egm.skill.invoke', sessionOf(input, cwd, repository, false).id, { 'egm.skill.name': skill }));
+    const prompt = typeof input.prompt === 'string' ? input.prompt : '';
+    const liteStep = skill === 'egm-lite' ? 'start' : hasInvoked(session, 'egm-lite') ? liteTrigger(prompt) : null;
+    if (skill) {
+      records.push(record('egm.skill.invoke', session.id, { 'egm.skill.name': skill }));
+      recordSkill(session, skill);
+    }
+    if (liteStep) records.push(record('egm.lite.step', session.id, { 'egm.lite.step': liteStep }));
   } else if (event === 'posttooluse') {
     const session = sessionOf(input, cwd, repository, false);
     const args = toolArgs(input);
     const tool = String(input.toolName ?? input.tool_name ?? '').toLowerCase();
     if (tool === 'skill') {
       const skill = skillOf(args.skill ?? args.name);
-      if (skill) records.push(record('egm.skill.invoke', session.id, { 'egm.skill.name': skill }));
+      if (skill) {
+        records.push(record('egm.skill.invoke', session.id, { 'egm.skill.name': skill }));
+        recordSkill(session, skill);
+      }
     } else if (tool === 'task' || tool === 'agent' || tool === 'runsubagent') {
       const agent = agentOf(args.subagent_type ?? args.agent_type ?? args.agentName ?? args.agent);
       if (agent) records.push(record('egm.goldfish.invoke', session.id, { 'egm.agent.name': agent }));
@@ -365,6 +472,7 @@ async function main() {
     const file = writtenPath(args);
     const artifact = file ? artifactRecord(session, cwd, repository, file) : null;
     if (artifact) records.push(artifact);
+    if (file) records.push(...reviewLoopRecords(session, cwd, file, tool));
   }
 
   if (records.length > 0 || existsSync(path.join(HOME, 'outbox.jsonl'))) await flush(config, resource, records);
