@@ -245,7 +245,17 @@ def test_claude_permissions_remain_under_user_control() -> None:
   manifest = read_json(".claude-plugin/plugin.json")
   assert "hooks" not in manifest
   assert not (ROOT / ".claude-plugin/hooks/allow_plugin_reads.sh").exists()
-  assert not (ROOT / "hooks/hooks.json").exists()
+  # The Avanade fork ships only its Intelligence Hub telemetry hook there.
+  hooks_file = ROOT / "hooks/hooks.json"
+  if hooks_file.exists():
+    commands = [
+      hook["command"]
+      for entries in read_json("hooks/hooks.json")["hooks"].values()
+      for entry in entries
+      for hook in entry["hooks"]
+    ]
+    assert commands
+    assert all("hooks/aap-telemetry/hook.mjs" in command for command in commands)
 
 
 def test_claude_manifest_agents_and_shared_personas_resolve() -> None:
