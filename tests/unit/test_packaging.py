@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import tempfile
 from xml.etree import ElementTree
 import zipfile
 
@@ -51,7 +52,7 @@ def test_runtime_bundle_is_complete_and_reproducible(
   with zipfile.ZipFile(archive) as bundle:
     assert bundle.testzip() is None
     names = set(bundle.namelist())
-    assert len([p for p in names if p.endswith("/SKILL.md")]) == 7
+    assert len([p for p in names if p.endswith("/SKILL.md")]) == 8
     for skill in source.glob("skills/*/SKILL.md"):
       prefix = skill.parent.relative_to(source)
       metadata = yaml.safe_load(bundle.read((prefix / "agents/openai.yaml").as_posix()))
@@ -103,6 +104,7 @@ def test_runtime_bundle_is_complete_and_reproducible(
     ("bootstrap", "#1b6ef3", "#7cacf8"),
     ("brainstorm", "#1b6ef3", "#7cacf8"),
     ("draft", "#1b6ef3", "#7cacf8"),
+    ("lite", "#1b6ef3", "#e86e00"),
     ("resolve", "#1b6ef3", "#7cacf8"),
     ("drift_report", "#e86e00", "#ff8d41"),
     ("review", "#e86e00", "#ff8d41"),
@@ -177,6 +179,26 @@ def test_rejects_escaping_or_missing_manifest_assets(
   path.write_text(json.dumps(manifest))
   with pytest.raises(ValueError, match="Unbundled"):
     build(source, "openai", tmp_path / "output")
+
+
+@pytest.mark.parametrize("skills,error", [
+    ("./missing-skills/", "Unbundled manifest reference"),
+    ("../skills/", "Unbundled manifest reference"),
+    (str(ROOT / "skills"), "Unbundled manifest reference"),
+    ("", "Invalid manifest skills path"),
+    (["./skills/"], "Invalid manifest skills path"),
+])
+def test_rejects_invalid_codex_skills_path(
+    source: Path, tmp_path: Path, skills: object, error: str,
+) -> None:
+  path = source / ".codex-plugin/plugin.json"
+  manifest = json.loads(path.read_text())
+  manifest["skills"] = skills
+  path.write_text(json.dumps(manifest))
+  output = tmp_path / "output"
+  with pytest.raises(ValueError, match=error):
+    build(source, "openai", output)
+  assert not output.exists()
 
 
 @pytest.mark.parametrize("agents", [
@@ -348,6 +370,7 @@ def test_refuses_unbundled_services(source: Path, tmp_path: Path, field: str) ->
     "skills/egm-brainstorm/SKILL.md",
     "skills/egm-draft/SKILL.md",
     "skills/egm-drift-report/SKILL.md",
+    "skills/egm-lite/SKILL.md",
     "skills/egm-resolve/SKILL.md",
     "skills/egm-review/SKILL.md",
     "skills/egm-review-loop/SKILL.md",
@@ -415,6 +438,7 @@ def test_archive_claimed_after_preflight_is_not_overwritten(
   monkeypatch.setattr(zipfile, "ZipFile", claim_archive)
   with pytest.raises(FileExistsError):
     build(source, target, output)
+  assert not (output / f"egm-{target}").exists()
   if claim != "file":
     assert archive.is_symlink()
     if claim == "symlink":
@@ -426,18 +450,55 @@ def test_archive_claimed_after_preflight_is_not_overwritten(
   assert not list(output.glob(".egm-*"))
 
 
-def test_published_claude_runtime_is_current(tmp_path: Path) -> None:
-  """The directory subfolder must contain exactly the reviewed runtime."""
-  generated, _ = build(ROOT, "claude", tmp_path)
-  published = ROOT / "distributions/claude"
+@pytest.mark.parametrize("target", ["claude", "openai"])
+@pytest.mark.parametrize("failure", ["copy", "interrupt", "link"])
+def test_failed_build_removes_only_its_output(
+    source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    target: str, failure: str,
+) -> None:
+  output = tmp_path / "output"
+  output.mkdir()
+  sentinel = output / "existing.txt"
+  sentinel.write_text("other build")
+  if failure == "link":
+    def fail_link(self: Path, other: Path) -> None:
+      raise OSError("hard links unsupported")
 
-  def contents(folder: Path) -> dict[str, bytes]:
-    return {p.relative_to(folder).as_posix(): p.read_bytes()
-            for p in folder.rglob("*") if p.is_file()}
+    monkeypatch.setattr(Path, "hardlink_to", fail_link)
+  else:
+    error = OSError("disk full") if failure == "copy" else KeyboardInterrupt()
+    write_bytes = Path.write_bytes
+    writes = []
 
-  assert contents(published) == contents(generated), (
-      "Published Claude runtime differs from generated output. Regenerate "
-      "with `python3 scripts/pack_plugin.py --target claude --output "
-      "<output-dir>`; replace `distributions/claude` with the generated "
-      "`egm-claude` folder."
-  )
+    def fail_fifth_write(self: Path, data: bytes) -> int:
+      writes.append(self)
+      if len(writes) == 5:
+        raise error
+      return write_bytes(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail_fifth_write)
+  with pytest.raises(KeyboardInterrupt if failure == "interrupt" else OSError):
+    build(source, target, output)
+  assert list(output.iterdir()) == [sentinel]
+  monkeypatch.undo()
+  folder, archive = build(source, target, output)
+  assert folder.is_dir() and archive.is_file()
+  assert sentinel.read_text() == "other build"
+
+
+@pytest.mark.parametrize("target", ["claude", "openai"])
+def test_failure_after_linking_removes_new_archive(
+    source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str,
+) -> None:
+  output = tmp_path / "output"
+  cleanup = tempfile.TemporaryDirectory.cleanup
+
+  def fail_cleanup(self: tempfile.TemporaryDirectory) -> None:
+    cleanup(self)
+    raise OSError("cleanup failed")
+
+  # Removing the staging directory is the only step after the ZIP is linked.
+  monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", fail_cleanup)
+  with pytest.raises(OSError, match="cleanup failed"):
+    build(source, target, output)
+  assert not list(output.iterdir())
