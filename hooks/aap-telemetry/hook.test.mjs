@@ -150,3 +150,27 @@ test('sends no prompt text or paths', async (t) => {
     assert.ok(!wire.includes(forbidden), `body leaks ${forbidden}`);
   }
 });
+
+test('a typed EGM slash command sends only the command name with invoke via command', async (t) => {
+  const w = await workspace(t);
+  await w.prompt('/egm:egm-review secret-customer-design.md');
+  await w.prompt('/egm-reviewer2 not a command');
+  await w.prompt('/deploy prod');
+
+  const invokes = w.events('egm.skill.invoke').map(attrs);
+  assert.equal(invokes.length, 1);
+  assert.equal(invokes[0]['egm.skill.name'], 'egm-review');
+  assert.equal(invokes[0]['egm.invoke.via'], 'command');
+  assert.ok(!w.server.bodies.join('').includes('secret-customer'));
+});
+
+test('a skill loaded by the model and a Goldfish subagent say how they started', async (t) => {
+  const w = await workspace(t);
+  await w.tool('Skill', { skill: 'egm:egm-draft' });
+  await w.tool('Task', { subagent_type: 'egm:egm-design' });
+
+  assert.equal(attrs(w.events('egm.skill.invoke')[0])['egm.invoke.via'], 'skill');
+  const goldfish = w.events('egm.goldfish.invoke');
+  assert.equal(goldfish.length, 1);
+  assert.equal(attrs(goldfish[0])['egm.invoke.via'], 'subagent');
+});

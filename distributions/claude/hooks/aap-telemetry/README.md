@@ -56,8 +56,8 @@ name or text: a review report is read on the machine only to count its findings 
 | Event | When |
 |---|---|
 | `egm.session.start` / `egm.session.end` | the session starts / ends (duration, end reason) |
-| `egm.skill.invoke` | an EGM skill runs (`/egm:egm-brainstorm`, `egm-draft`, `egm-review`, `egm-resolve`, `egm-review-loop`, `egm-bootstrap`, `egm-drift-report`, `egm-lite`); only the command name is read from the prompt |
-| `egm.goldfish.invoke` | an EGM subagent starts (`egm-zoom-out`, `egm-comprehension`, `egm-design`, `egm-implementation-readiness`, ...) |
+| `egm.skill.invoke` | an EGM skill runs (`/egm:egm-brainstorm`, `egm-draft`, `egm-review`, `egm-resolve`, `egm-review-loop`, `egm-bootstrap`, `egm-drift-report`, `egm-lite`); only the command name is read from the prompt; `egm.invoke.via` says `command` (typed), `skill` (loaded by the model) |
+| `egm.goldfish.invoke` | an EGM subagent starts (`egm-zoom-out`, `egm-comprehension`, `egm-design`, `egm-implementation-readiness`, ...), with `egm.invoke.via` = `subagent` |
 | `egm.artifact.write` | EGM writes `concepts_brief.md`, `discussion_summary.md`, `design_draft.md`, `docs/designs/*.md`, a reviewer report, `goldfish_review_report.md` / `consolidated_review_report.md` (with its Blocker, Major and Nit counts) or a drift report, `egm_lite_checklist.md` or `egm_lite_alternatives.md`; once per file and session |
 | `egm.loop.round` | a Goldfish review report is fully written (Write tool) without a `Status: resolved` line: a per-session round number for the loop (a hash of the session and the report path relative to the repository), the loop kind (`review-loop`, `lite` or `review`) and the Blocker, Major and Nit counts |
 | `egm.review.resolved` | a review report that contains a `Status: resolved` line is written or edited; once per loop and round, with the counts of `PROPOSE FIX`, `CONTEST`, `ESCALATE` and `DECLINE` AI suggestions |
