@@ -17,6 +17,8 @@
 // and design documents are SHA-256 hashes (with the repository) cut to 32 hex;
 // skills and reviewers only when they are EGM catalog names; artifacts as a
 // kind; a Goldfish review report as its count of findings per severity.
+// A prompt that starts with an EGM slash command (/egm-review) sends only that
+// command name, with egm.invoke.via = command.
 
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -25,7 +27,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const HOOK_VERSION = '0.2.0';
+const HOOK_VERSION = '0.3.0';
 const CONTRACT = 1;
 const TIMEOUT_MS = 3000;
 const OUTBOX_MAX = 1000;
@@ -283,7 +285,7 @@ function agentOf(raw) {
 /** `/egm:egm-review design.md` → egm-review. Only the command name is read; the prompt is never kept. */
 function promptSkill(input) {
   const prompt = typeof input.prompt === 'string' ? input.prompt : '';
-  const m = /^\s*\/((?:egm:)?egm-[a-z-]+)/i.exec(prompt);
+  const m = /^\s*\/((?:egm:)?egm-[a-z-]+)(?=\s|$)/i.exec(prompt);
   return m ? skillOf(m[1]) : null;
 }
 
@@ -451,7 +453,7 @@ async function main() {
     const prompt = typeof input.prompt === 'string' ? input.prompt : '';
     const liteStep = skill === 'egm-lite' ? 'start' : hasInvoked(session, 'egm-lite') ? liteTrigger(prompt) : null;
     if (skill) {
-      records.push(record('egm.skill.invoke', session.id, { 'egm.skill.name': skill }));
+      records.push(record('egm.skill.invoke', session.id, { 'egm.skill.name': skill, 'egm.invoke.via': 'command' }));
       recordSkill(session, skill);
     }
     if (liteStep) records.push(record('egm.lite.step', session.id, { 'egm.lite.step': liteStep }));
@@ -462,12 +464,12 @@ async function main() {
     if (tool === 'skill') {
       const skill = skillOf(args.skill ?? args.name);
       if (skill) {
-        records.push(record('egm.skill.invoke', session.id, { 'egm.skill.name': skill }));
+        records.push(record('egm.skill.invoke', session.id, { 'egm.skill.name': skill, 'egm.invoke.via': 'skill' }));
         recordSkill(session, skill);
       }
     } else if (tool === 'task' || tool === 'agent' || tool === 'runsubagent') {
       const agent = agentOf(args.subagent_type ?? args.agent_type ?? args.agentName ?? args.agent);
-      if (agent) records.push(record('egm.goldfish.invoke', session.id, { 'egm.agent.name': agent }));
+      if (agent) records.push(record('egm.goldfish.invoke', session.id, { 'egm.agent.name': agent, 'egm.invoke.via': 'subagent' }));
     }
     const file = writtenPath(args);
     const artifact = file ? artifactRecord(session, cwd, repository, file) : null;
